@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 class Patricia {
     struct Node;
@@ -27,8 +28,7 @@ class Patricia {
     Node*& edge(Node* n, const std::string& key);
     Node* candidate(const std::string& key) const;
     Node* trueParent(Node* target, const std::string& key) const;
-    void clearDescendants(Node* n, int parentBit);
-    bool writeRecords(std::FILE* file, const Node* node, int parentBit) const;
+    bool writeRecords(std::FILE* file) const;
     const char* readSnapshot(std::FILE* file);
     
 public:
@@ -169,31 +169,31 @@ Patricia::Node* Patricia::trueParent(Node* target, const std::string& key) const
     return parent;
 }
 
-void Patricia::clearDescendants(Node *n, int parentBit) {
-    if (n->bit <= parentBit) {
-        return;
+bool Patricia::writeRecords(std::FILE* file) const {
+    std::vector<const Node*> pending;
+    if (head->left != head) {
+        pending.push_back(head->left);
     }
 
-    clearDescendants(n->left, n->bit);
-    clearDescendants(n->right, n->bit);
+    while (!pending.empty()) {
+        const Node* node = pending.back();
+        pending.pop_back();
 
-    delete n;
-}
+        const std::size_t length = node->key.size();
+        if (!writeNumber(file, length, 2) ||
+            std::fwrite(node->key.data(), 1, length, file) != length ||
+            !writeNumber(file, node->value, 8)) {
+            return false;
+        }
 
-bool Patricia::writeRecords(std::FILE* file, const Node* node, int parentBit) const {
-    if (node->bit <= parentBit) {
-        return true;
+        if (node->right->bit > node->bit) {
+            pending.push_back(node->right);
+        }
+        if (node->left->bit > node->bit) {
+            pending.push_back(node->left);
+        }
     }
-
-    const std::size_t length = node->key.size();
-    if (!writeNumber(file, length, 2) ||
-        std::fwrite(node->key.data(), 1, length, file) != length ||
-        !writeNumber(file, node->value, 8)) {
-        return false;
-    }
-
-    return writeRecords(file, node->left, node->bit) &&
-           writeRecords(file, node->right, node->bit);
+    return true;
 }
 
 const char* Patricia::readSnapshot(std::FILE* file) {
@@ -240,10 +240,35 @@ Patricia::Patricia() {
 }
 
 Patricia::~Patricia() {
-    if (head->left != head) {
-        clearDescendants(head->left, head->bit);
+    Node* node = head->left == head ? nullptr : head->left;
+    Node* pending = nullptr;
+    Node* visited = nullptr;
+
+    // Reuse left links for the traversal stack so destruction never allocates.
+    while (node || pending) {
+        if (node) {
+            Node* left = node->left->bit > node->bit ? node->left : nullptr;
+            if (node->right->bit <= node->bit) {
+                node->right = nullptr;
+            }
+            node->left = pending;
+            pending = node;
+            node = left;
+        } else {
+            Node* parent = pending;
+            pending = parent->left;
+            node = parent->right;
+            parent->left = visited;
+            visited = parent;
+        }
     }
 
+    // Keep every bit index readable until all backward links have been classified.
+    while (visited) {
+        Node* next = visited->left;
+        delete visited;
+        visited = next;
+    }
     delete head;
 }
 
@@ -287,8 +312,15 @@ const char* Patricia::save(const std::string& path) const {
         return "Cannot open temporary dictionary file";
     }
 
-    const bool written = std::fwrite(fileSignature, 1, signatureSize, file) == signatureSize &&
-                         writeRecords(file, head->left, head->bit);
+    bool written;
+    try {
+        written = std::fwrite(fileSignature, 1, signatureSize, file) == signatureSize &&
+                  writeRecords(file);
+    } catch (...) {
+        std::fclose(file);
+        std::remove(temporaryPath.c_str());
+        throw;
+    }
     const bool closed = std::fclose(file) == 0;
     if (!written || !closed) {
         std::remove(temporaryPath.c_str());
